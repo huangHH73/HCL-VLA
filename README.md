@@ -1,6 +1,6 @@
 # HCL-VLA: Hierarchical Continual Learning for Vision-Language-Action Models
 
-This repository implements a continual learning pipeline for VLA (Vision-Language-Action) models on the [LIBERO](https://github.com/Lifelong-Robot-Learning/LIBERO) benchmark. The method learns a sequence of tasks without forgetting by combining task-specific LoRA fine-tuning, model merging via task arithmetic, and a lightweight gating network trained with replay.
+This repository implements a continual learning pipeline for VLA (Vision-Language-Action) models on the [LIBERO](https://github.com/Lifelong-Robot-Learning/LIBERO) benchmark. The method learns a sequence of tasks without forgetting by combining task-specific LoRA fine-tuning, model fusion via task arithmetic, and a lightweight gating network trained with replay.
 
 ## Installation
 
@@ -85,15 +85,15 @@ Key hyperparameters:
 | `BATCH_SIZE` | Per-GPU batch size during fine-tuning |
 | `GRAD_ACCUMULATION_STEPS` | Number of steps to accumulate gradients before an optimizer update |
 | `LEARNING_RATE` | Learning rate for fine-tuning |
-| `ALGO_VLM` | Merging algorithm applied to VLM backbone weights |
-| `ALGO_OTHER` | Merging algorithm applied to non-VLM weights (action head, etc.) |
+| `ALGO_VLM` | Fusion algorithm applied to VLM backbone weights |
+| `ALGO_OTHER` | Fusion algorithm applied to non-VLM weights (action head, etc.) |
 | `PER_TASK_STEPS` | Gating network training steps allocated per task |
 | `S_LEARNING_RATE` | Learning rate for the gating network |
 | `S_BATCH_SIZE` | Batch size during gating network training |
 | `S_GRAD_ACCUMULATION_STEPS` | Gradient accumulation steps during gating network training |
 | `REPLAY_RATIO` | Fraction of each batch drawn from replay data of previous tasks |
-| `OLD_TASK_SAMPLE_WEIGHT` | Loss weight for replay samples from previous tasks |
-| `CURRENT_TASK_WEIGHT_ALPHA` | Scales the loss weight of the current task relative to the number of old tasks |
+| `OLD_TASK_SAMPLE_WEIGHT` | Sampling weight for each old task — controls how often each previous task's data is drawn during replay |
+| `CURRENT_TASK_WEIGHT_ALPHA` | Sampling weight multiplier for the current task, computed as `alpha × number_of_old_tasks` — gives the current task proportionally more sampling opportunities relative to each individual old task |
 
 Then run:
 
@@ -108,7 +108,7 @@ This sequentially executes Phase 1 → Phase 2 → Phase 3 → Evaluation for ea
 
 ## Evaluation Only
 
-To evaluate a merged checkpoint on LIBERO:
+To evaluate a fusion checkpoint on LIBERO:
 
 ```bash
 python experiments/robot/libero/run_libero_eval_replay.py \
@@ -134,16 +134,16 @@ HCL-VLA/
 ├── finetune_continual.py            # Phase 1: continual fine-tuning (task 1+)
 ├── train_replay.py                  # Phase 3: gating network training with replay
 ├── model_merge/
-│   ├── merge_first.py               # Merge task0 + task1 (first merge)
-│   ├── merge_merge.py               # Incremental merge (task N into existing MoE)
+│   ├── merge_first.py               # Fuse task0 + task1 (first fusion)
+│   ├── merge_merge.py               # Incremental fusion (task N into existing model)
 │   ├── run_merge_first.py           # CLI wrapper for merge_first
-│   └── run_merge_incremental.py     # CLI wrapper for incremental merge
+│   └── run_merge_incremental.py     # CLI wrapper for incremental fusion
 ├── experiments/robot/
 │   ├── openvla_utils.py             # Model loading utilities (action head, processor, etc.)
 │   ├── robot_utils.py               # General robot/model utilities
 │   └── libero/
 │       ├── run_libero_eval.py       # Evaluation (sequential models)
-│       ├── run_libero_eval_replay.py # Evaluation (merged MoE models)
+│       ├── run_libero_eval_replay.py # Evaluation (fusion checkpoints after replay training)
 │       ├── libero_utils.py          # LIBERO environment helpers
 │       └── regenerate_libero_dataset.py
 ├── prismatic/                       # VLM backbone (Prismatic / OpenVLA)
