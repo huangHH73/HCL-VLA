@@ -1,5 +1,6 @@
 # HCL-VLA: Heterogeneous Component-Level Continual Learning for Vision-Language-Action Models
 
+
 This repository implements a continual learning pipeline for VLA (Vision-Language-Action) models on the [LIBERO](https://github.com/Lifelong-Robot-Learning/LIBERO) benchmark. The method learns a sequence of tasks without forgetting by combining task-specific LoRA fine-tuning, model fusion via task arithmetic, and a lightweight gating network trained with replay.
 
 ## Installation
@@ -26,6 +27,7 @@ pip install -r experiments/robot/libero/libero_requirements.txt
 cd ..
 
 # Install FusionBench
+git clone https://github.com/tanganke/fusion_bench
 cd fusion_bench
 pip install -e .
 cd ..
