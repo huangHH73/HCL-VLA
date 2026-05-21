@@ -11,7 +11,6 @@ python experiments/robot/libero/run_libero_eval_replay.py \
   --task_suite_name "libero_spatial" \
   --load_moe True \
   --pretrained_vlm_checkpoint /pretrained_models/Pretrained-VLM \
-  --k_gate 8 \
   --nonzero_layer_keys_path /different_keys.pt \
   --action_head_layer_num 2 \
   --num_trials_per_task $num_trial \
