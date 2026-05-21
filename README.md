@@ -119,7 +119,6 @@ python experiments/robot/libero/run_libero_eval_replay.py \
     --eval_tasks  task0,task1,task2 \
     --num_trials_per_task  50 \
     --load_moe  True \
-    --k_gate  8 \
     --nonzero_layer_keys_path  /path/to/HCL-VLA/different_keys_spatial.pt \
     --action_head_layer_num  2
 ```
