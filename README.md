@@ -2,28 +2,6 @@
 
 This repository implements a continual learning pipeline for VLA (Vision-Language-Action) models on the [LIBERO](https://github.com/Lifelong-Robot-Learning/LIBERO) benchmark. The method learns a sequence of tasks without forgetting by combining task-specific LoRA fine-tuning, model merging via task arithmetic, and a lightweight gating network trained with replay.
 
-## Pipeline Overview
-
-The full pipeline runs three phases per new task:
-
-```
-Task 0          Task 1                Task 2                ...
-finetune ──┐   finetune ──┐          finetune ──┐
-           │              │                      │
-           └──► merge ────┴──► merge ────────────┴──► merge ──► ...
-                    │                    │
-                    └── train gating S ──┘
-                    └── eval
-```
-
-1. **Phase 1 – LoRA Fine-tuning** (`finetune.py` / `finetune_continual.py`): Fine-tune the VLM backbone and action head on each task independently using LoRA. Task 0 starts from the pretrained model; subsequent tasks resume from the previous task's checkpoint.
-
-2. **Phase 2 – Model Merging** (`model_merge/`): Merge task-specific LoRA weights into a shared Mixture-of-Experts (MoE) model using [FusionBench](https://github.com/tanganke/fusion_bench) algorithms (TALL-Mask, Task Arithmetic, TIES, etc.).
-
-3. **Phase 3 – Gating Network Training** (`train_replay.py`): Freeze the merged model and train a continuous gating network *S* that routes inputs to the correct expert using task prototypes and experience replay across all seen tasks.
-
----
-
 ## Installation
 
 ```bash
@@ -100,18 +78,22 @@ END_TASK = 9                    # last task index (0-indexed)
 
 Key hyperparameters:
 
-| Variable | Default | Description |
-|---|---|---|
-| `MAX_STEPS` | 5005 | Training steps per task (Phase 1) |
-| `LORA_RANK` | 64 | LoRA rank for fine-tuning |
-| `BATCH_SIZE` | 4 | Batch size (Phase 1) |
-| `LEARNING_RATE` | 1e-4 | Learning rate (Phase 1) |
-| `ALGO_VLM` | `"hclvlm"` | VLM merging algorithm |
-| `ALGO_OTHER` | `"weighted_average"` | Action head / other merging algorithm |
-| `K_GATE` | 8 | Top-K gate sparsity |
-| `PER_TASK_STEPS` | 500 | Gating network training steps per task (Phase 3) |
-| `S_LEARNING_RATE` | 2e-4 | Learning rate for gating network (Phase 3) |
-| `REPLAY_RATIO` | 0.2 | Fraction of replay data per batch (Phase 3) |
+| Variable | Description |
+|---|---|
+| `MAX_STEPS` | Total gradient steps for fine-tuning each task |
+| `LORA_RANK` | Rank of the LoRA adapters used during fine-tuning |
+| `BATCH_SIZE` | Per-GPU batch size during fine-tuning |
+| `GRAD_ACCUMULATION_STEPS` | Number of steps to accumulate gradients before an optimizer update |
+| `LEARNING_RATE` | Learning rate for fine-tuning |
+| `ALGO_VLM` | Merging algorithm applied to VLM backbone weights |
+| `ALGO_OTHER` | Merging algorithm applied to non-VLM weights (action head, etc.) |
+| `PER_TASK_STEPS` | Gating network training steps allocated per task |
+| `S_LEARNING_RATE` | Learning rate for the gating network |
+| `S_BATCH_SIZE` | Batch size during gating network training |
+| `S_GRAD_ACCUMULATION_STEPS` | Gradient accumulation steps during gating network training |
+| `REPLAY_RATIO` | Fraction of each batch drawn from replay data of previous tasks |
+| `OLD_TASK_SAMPLE_WEIGHT` | Loss weight for replay samples from previous tasks |
+| `CURRENT_TASK_WEIGHT_ALPHA` | Scales the loss weight of the current task relative to the number of old tasks |
 
 Then run:
 
