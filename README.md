@@ -62,7 +62,6 @@ data/
     └── libero_10/
 ```
 
-Use `experiments/robot/libero/regenerate_libero_dataset.py` to regenerate per-task splits from the raw LIBERO data if needed.
 
 ---
 
