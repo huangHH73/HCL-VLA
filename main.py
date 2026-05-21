@@ -61,7 +61,7 @@ PER_TASK_STEPS = 500
 ALGO_VLM = "hclvlm"
 ALGO_OTHER = "weighted_average"
 
-K_GATE = 8
+
 ACTION_HEAD_LAYER_NUM = 2
 
 NUM_TRIAL = 50
@@ -252,7 +252,6 @@ def merge_first():
         "--dataset", DATASET,
         "--save_dir", MERGE_OUTPUT_DIR,
 
-        "--k_gate", str(K_GATE),
         "--action_head_layer_num", str(ACTION_HEAD_LAYER_NUM),
 
         "--algo_vlm", ALGO_VLM,
@@ -282,7 +281,6 @@ def merge_incremental(cur_task_idx):
         "--dataset", DATASET,
         "--save_dir", MERGE_OUTPUT_DIR,
 
-        "--k_gate", str(K_GATE),
         "--action_head_layer_num", str(ACTION_HEAD_LAYER_NUM),
 
         "--algo_vlm", ALGO_VLM,
@@ -424,9 +422,6 @@ def eval_stage(cur_task_idx, dataset_cfg):
 
         "--pretrained_vlm_checkpoint",
         PRETRAINED_VLM_CHECKPOINT,
-
-        "--k_gate",
-        str(K_GATE),
 
         "--nonzero_layer_keys_path",
         dataset_cfg["nonzero_layer_keys_path"],
