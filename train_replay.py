@@ -50,6 +50,8 @@ from prismatic.vla.constants import NUM_TOKENS
 
 os.environ["TOKENIZERS_PARALLELISM"] = "false"
 
+EXPERT_TEXT_EMBEDDINGS_NAME = "expert_text_embeddings.pt"
+
 
 # =========================
 # Config
@@ -100,10 +102,10 @@ class TrainSConfig:
     save_name: str = "s_net.pt"
     model_family: str = "mergevla"
 
-    # ===== prototype task input =====
+    # ===== S input =====
     prototype_dim: int = 896
     prototype_path: str = ""
-    use_task_prototype: bool = True
+    use_task_prototype: bool = False
 
     train_delta_params: bool = True
     delta_learning_rate: float = 1e-5
@@ -118,9 +120,18 @@ class SGatingNet(nn.Module):
     Takes a batch of aggregated features, outputs one gate scalar per parameter tensor.
     Output dim = len(delta_param_keys)
     """
-    def __init__(self, input_dim: int, num_gates: int, hidden_dim: int = 512, clip_value: float = 1.0):
+    def __init__(
+            self,
+            input_dim: int,
+            num_gates: int,
+            hidden_dim: int = 512,
+            clip_value: float = 1.0,
+            input_mode_id: int = 1,
+    ):
         super().__init__()
         self.clip_value = clip_value
+        # Persist the S-input modality in the checkpoint. 0 = prototype, 1 = text.
+        self.register_buffer("_input_mode_id", torch.tensor(input_mode_id, dtype=torch.long))
         self.net = nn.Sequential(
             nn.Linear(input_dim, hidden_dim),
             nn.ReLU(),
@@ -682,8 +693,11 @@ def extract_s_input_feature(
         device: torch.device,
 ) -> torch.Tensor:
     """
-    Use only tokens after 'What action should the robot take to' in the second segment
-    as input features for S.
+    Average the token embeddings of the task instruction after
+    'What action should the robot take to' in the second prompt segment.
+
+    The MiniVLM used by this project has an embedding dimension of 896, so the
+    returned vector can be fed directly to SGatingNet without a projection.
 
     Returns:
         feat: [D]
@@ -716,15 +730,91 @@ def extract_s_input_feature(
                     target_mask = torch.cat([target_mask, pad], dim=0)
 
             if target_mask.sum() == 0:
-                sample_feat = token_embeds[b].mean(dim=0)   # [D]
-            else:
-                sample_feat = token_embeds[b][target_mask].mean(dim=0)  # [D]
+                raise ValueError(
+                    "Could not locate task-instruction tokens for the S-gate input. "
+                    "Refusing to average the full multimodal prompt."
+                )
+
+            sample_feat = token_embeds[b][target_mask].mean(dim=0)  # [D]
 
             per_sample_feats.append(sample_feat)
 
         feat = torch.stack(per_sample_feats, dim=0).mean(dim=0)   # [D]
 
     return feat
+
+
+def save_expert_text_embedding_bank(
+        task_names: List[str],
+        task_loaders: Dict[str, DataLoader],
+        task2idx: Dict[str, int],
+        base_model: nn.Module,
+        processor,
+        device: torch.device,
+        output_dir: str,
+) -> str:
+    """Build and save one 896-D mean instruction embedding for every MoE expert."""
+    ordered_tasks = [None] * len(task2idx)
+    for task_name, expert_idx in task2idx.items():
+        expert_idx = int(expert_idx)
+        if expert_idx < 0 or expert_idx >= len(ordered_tasks):
+            raise ValueError(f"Invalid expert index for {task_name}: {expert_idx}")
+        if ordered_tasks[expert_idx] is not None:
+            raise ValueError(f"Duplicate expert index in task2idx: {expert_idx}")
+        ordered_tasks[expert_idx] = task_name
+
+    if any(task_name is None for task_name in ordered_tasks):
+        raise ValueError(f"task2idx must contain contiguous expert indices: {task2idx}")
+
+    missing_tasks = [task_name for task_name in ordered_tasks if task_name not in task_names]
+    if missing_tasks:
+        raise KeyError(f"Missing replay tasks required by task2idx: {missing_tasks}")
+
+    embeddings_by_task = {}
+    for task_name in ordered_tasks:
+        try:
+            batch = next(iter(task_loaders[task_name]))
+        except StopIteration as exc:
+            raise RuntimeError(f"No replay samples available for {task_name}") from exc
+
+        embedding = extract_s_input_feature(
+            base_model=base_model,
+            batch=batch,
+            processor=processor,
+            device=device,
+        ).detach().float().cpu().view(-1)
+
+        if embedding.numel() != 896:
+            raise ValueError(
+                f"Expected a 896-dimensional instruction embedding for {task_name}, "
+                f"got {embedding.numel()}."
+            )
+        embeddings_by_task[task_name] = embedding
+
+    expert_embeddings = torch.stack(
+        [embeddings_by_task[task_name] for task_name in ordered_tasks],
+        dim=0,
+    )  # [num_experts, 896]
+
+    payload = {
+        "version": 1,
+        "embedding_dim": 896,
+        "task2idx": {task_name: int(task2idx[task_name]) for task_name in ordered_tasks},
+        "tasks_by_index": ordered_tasks,
+        "embeddings": expert_embeddings,
+    }
+    output_path = os.path.join(output_dir, EXPERT_TEXT_EMBEDDINGS_NAME)
+    torch.save(payload, output_path)
+    print(f"[INFO] Saved expert text embedding bank to: {output_path}")
+    for task_name in ordered_tasks:
+        expert_idx = int(task2idx[task_name])
+        embedding_norm = embeddings_by_task[task_name].norm().item()
+        print(
+            f"[INFO] Expert text embedding: task={task_name}, "
+            f"expert_idx={expert_idx}, norm={embedding_norm:.6f}"
+        )
+
+    return output_path
 
 
 def build_delta_key_map(
@@ -1045,6 +1135,10 @@ def train_s_replay(cfg: TrainSConfig):
         s_input_dim = cfg.prototype_dim
     else:
         s_input_dim = llm_dim
+        if s_input_dim != 896:
+            raise ValueError(
+                f"Expected a 896-dimensional MiniVLM text embedding, got llm_dim={s_input_dim}."
+            )
 
     print(f"[INFO] num_gates = {num_gates}")
     print(f"[INFO] llm_dim = {llm_dim}")
@@ -1057,12 +1151,25 @@ def train_s_replay(cfg: TrainSConfig):
         num_gates=num_gates,
         hidden_dim=cfg.gate_hidden_dim,
         clip_value=cfg.gate_clip_value,
+        input_mode_id=0 if cfg.use_task_prototype else 1,
     ).to(device)
 
     if os.path.exists(s_path):
-        print(f"[INFO] Loading existing S from: {s_path}")
-        print(f"[INFO] Detected existing S weights. Will continue training from this checkpoint.")
-        s_net.load_state_dict(torch.load(s_path, map_location="cpu"))
+        existing_s_state = torch.load(s_path, map_location="cpu")
+        expected_mode_id = 0 if cfg.use_task_prototype else 1
+        saved_mode = existing_s_state.get("_input_mode_id")
+        saved_mode_id = int(saved_mode.item()) if torch.is_tensor(saved_mode) else None
+
+        if saved_mode_id == expected_mode_id:
+            print(f"[INFO] Loading existing S from: {s_path}")
+            print("[INFO] S-input modality matches; continuing training from this checkpoint.")
+            s_net.load_state_dict(existing_s_state)
+        else:
+            print(
+                f"[WARNING] Ignoring incompatible S checkpoint at {s_path}: "
+                f"saved input_mode_id={saved_mode_id}, expected={expected_mode_id}."
+            )
+            print("[INFO] Initializing a new S network for text-embedding input.")
     else:
         print("[INFO] No existing S found. Initialize new S.")
 
@@ -1090,8 +1197,20 @@ def train_s_replay(cfg: TrainSConfig):
     for task_name in task_names:
         loader = make_single_task_loader(cfg, task_name, processor, resize_resolution)
         task_loaders[task_name] = loader
-        task_iters[task_name] = iter(loader)
         print(f"[INFO] built loader for {task_name}")
+
+    save_expert_text_embedding_bank(
+        task_names=task_names,
+        task_loaders=task_loaders,
+        task2idx=task2idx,
+        base_model=base_model,
+        processor=processor,
+        device=device,
+        output_dir=cfg.shared_checkpoint_dir,
+    )
+
+    for task_name, loader in task_loaders.items():
+        task_iters[task_name] = iter(loader)
 
     s_net.train()
     optimizer.zero_grad()
