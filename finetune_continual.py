@@ -6,10 +6,10 @@ Fine-tunes Qwen2.5-0.5B via LoRA.
 
 import os
 import time
-from collections import deque
+from collections import deque, OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, Optional, Tuple, Type
+from typing import Dict, List, Optional, Tuple, Type
 import torch.nn.functional as F
 import shutil
 import draccus
@@ -36,7 +36,7 @@ from experiments.robot.openvla_utils import (
 from prismatic.extern.hf.configuration_prismatic import OpenVLAConfig
 from prismatic.extern.hf.modeling_prismatic import OpenVLAForActionPrediction
 from prismatic.extern.hf.processing_prismatic import PrismaticImageProcessor, PrismaticProcessor
-from prismatic.models.action_heads import L1RegressionActionHead
+from prismatic.models.action_heads import L1RegressionActionHead, L1RegressionMoEActionHead
 from prismatic.models.backbones.llm.prompting import PurePromptBuilder
 from prismatic.models.film_vit_wrapper import FiLMedPrismaticVisionBackbone
 from prismatic.models.projectors import ProprioProjector
@@ -71,6 +71,15 @@ class FinetuneConfig:
     vlm_path: str = "openvla/openvla-7b"             # Path to OpenVLA model (on HuggingFace Hub or stored locally)
     use_minivlm: bool = False                        # Whether to use the prompt of Qwen
     resum_vla_path: str = "openvla/openvla-7b"       # Path to OpenVLA model (on HuggingFace Hub or stored locally)
+    resume_from_replay: bool = False                 # Initialize from previous merged checkpoint after Replay/S
+    replay_merged_checkpoint: str = ""               # Previous merge_N_* checkpoint containing delta/S/MoE
+    replay_source_task: str = ""                     # Previous task whose evaluation-time weights initialize this task
+    pretrained_vlm_checkpoint: str = ""              # Base VLM used by base + gate * delta
+    nonzero_layer_keys_path: str = ""                # Parameter tensors controlled by S
+    action_head_layer_num: int = 2                   # Number of task-specific Action Head blocks
+    k_gate: int = 8                                  # Stored MoE router rank
+    gate_hidden_dim: int = 512                       # Hidden dimension of the saved S network
+    gate_clip_value: float = 1.0                     # Output scale used by the saved S network
 
     # Dataset
     data_root_dir: Path = Path("datasets/rlds")      # Directory containing RLDS datasets
@@ -152,6 +161,253 @@ def remove_ddp_in_checkpoint(state_dict) -> dict:
         else:
             new_state_dict[k] = v
     return new_state_dict
+
+
+class ReplaySGatingNet(nn.Module):
+    """S network architecture used by train_replay.py and replay evaluation."""
+
+    def __init__(self, input_dim, num_gates, hidden_dim=512, clip_value=1.0, input_mode_id=1):
+        super().__init__()
+        self.clip_value = clip_value
+        self.register_buffer("_input_mode_id", torch.tensor(input_mode_id, dtype=torch.long))
+        self.net = nn.Sequential(
+            nn.Linear(input_dim, hidden_dim),
+            nn.ReLU(),
+            nn.Linear(hidden_dim, num_gates),
+        )
+
+    def forward(self, x):
+        if x.dim() == 1:
+            x = x.unsqueeze(0)
+        return (torch.tanh(self.net(x)) * self.clip_value).squeeze(0)
+
+
+def load_replay_selected_keys(path: str) -> List[str]:
+    if not path or not os.path.exists(path):
+        raise FileNotFoundError(f"Replay selected-key file not found: {path}")
+    keys = torch.load(path, map_location="cpu")
+    if not isinstance(keys, list):
+        raise TypeError(f"Expected List[str] in {path}, got {type(keys)}")
+    return [k for k in keys if isinstance(k, str)]
+
+
+def load_replay_embedding_bank(cfg: FinetuneConfig):
+    bank_path = Path(cfg.replay_merged_checkpoint) / "expert_text_embeddings.pt"
+    task2idx_path = Path(cfg.replay_merged_checkpoint) / "task2idx.pt"
+    if not bank_path.exists():
+        raise FileNotFoundError(f"Expert text embedding bank not found: {bank_path}")
+    if not task2idx_path.exists():
+        raise FileNotFoundError(f"task2idx.pt not found: {task2idx_path}")
+
+    payload = torch.load(bank_path, map_location="cpu")
+    task2idx = torch.load(task2idx_path, map_location="cpu")
+    embeddings = payload.get("embeddings") if isinstance(payload, dict) else None
+    tasks_by_index = payload.get("tasks_by_index") if isinstance(payload, dict) else None
+    saved_task2idx = payload.get("task2idx") if isinstance(payload, dict) else None
+
+    expected_task2idx = {name: int(idx) for name, idx in task2idx.items()}
+    if saved_task2idx != expected_task2idx:
+        raise ValueError(
+            f"Embedding-bank task mapping differs from task2idx.pt: "
+            f"bank={saved_task2idx}, task2idx={expected_task2idx}"
+        )
+    if not torch.is_tensor(embeddings) or tuple(embeddings.shape) != (len(task2idx), 896):
+        shape = tuple(embeddings.shape) if torch.is_tensor(embeddings) else None
+        raise ValueError(f"Expected expert embeddings of shape {(len(task2idx), 896)}, got {shape}")
+    if not isinstance(tasks_by_index, list) or len(tasks_by_index) != len(task2idx):
+        raise ValueError("Invalid tasks_by_index in expert_text_embeddings.pt")
+    if cfg.replay_source_task not in expected_task2idx:
+        raise KeyError(
+            f"Replay source task {cfg.replay_source_task!r} not found; "
+            f"available={list(expected_task2idx)}"
+        )
+
+    source_idx = expected_task2idx[cfg.replay_source_task]
+    source_embedding = embeddings[source_idx].float().view(-1)
+    similarities = F.cosine_similarity(
+        embeddings.float(),
+        source_embedding.unsqueeze(0).expand_as(embeddings),
+        dim=1,
+        eps=1e-8,
+    )
+    selected_expert_idx = int(similarities.argmax().item())
+    selected_expert_task = tasks_by_index[selected_expert_idx]
+    similarity_log = {
+        task_name: float(similarities[idx].item())
+        for idx, task_name in enumerate(tasks_by_index)
+    }
+    print(f"[Replay Resume] source task: {cfg.replay_source_task}")
+    print(f"[Replay Resume] expert text similarities: {similarity_log}")
+    print(
+        f"[Replay Resume] selected expert: idx={selected_expert_idx}, "
+        f"task={selected_expert_task}"
+    )
+    return source_embedding, selected_expert_idx, expected_task2idx
+
+
+def build_replay_gate_key_map(base_sd, delta_sd, selected_keys):
+    selected_set = set(selected_keys)
+    gate_keys = []
+    for key, value in delta_sd.items():
+        if key == "action_queries.weight":
+            continue
+        if key not in base_sd or not torch.is_floating_point(value):
+            continue
+        if key not in selected_set:
+            continue
+        gate_keys.append(key)
+    gate_keys = sorted(gate_keys)
+    missing = sorted(selected_set - set(gate_keys))
+    if missing:
+        print(f"[Replay Resume] warning: {len(missing)} selected keys are unavailable; first={missing[:10]}")
+    return gate_keys, {key: idx for idx, key in enumerate(gate_keys)}
+
+
+def load_vla_backbone_from_replay(cfg: FinetuneConfig, device):
+    """Materialize the exact evaluation-style VLM: base + S(text) * merged delta."""
+    print(f"[Replay Resume] loading base VLM: {cfg.pretrained_vlm_checkpoint}")
+    base_vla = AutoModelForVision2Seq.from_pretrained(
+        cfg.pretrained_vlm_checkpoint,
+        torch_dtype=torch.bfloat16,
+        low_cpu_mem_usage=False,
+        trust_remote_code=False,
+    )
+    print(f"[Replay Resume] loading merged delta: {cfg.replay_merged_checkpoint}")
+    delta_vla = AutoModelForVision2Seq.from_pretrained(
+        cfg.replay_merged_checkpoint,
+        torch_dtype=torch.bfloat16,
+        low_cpu_mem_usage=False,
+        trust_remote_code=False,
+    )
+
+    base_sd = base_vla.state_dict()
+    delta_sd = delta_vla.state_dict()
+    selected_keys = load_replay_selected_keys(cfg.nonzero_layer_keys_path)
+    gate_keys, key2idx = build_replay_gate_key_map(base_sd, delta_sd, selected_keys)
+
+    source_embedding, selected_expert_idx, _ = load_replay_embedding_bank(cfg)
+    s_net = ReplaySGatingNet(
+        input_dim=896,
+        num_gates=len(gate_keys),
+        hidden_dim=cfg.gate_hidden_dim,
+        clip_value=cfg.gate_clip_value,
+        input_mode_id=1,
+    )
+    s_path = Path(cfg.replay_merged_checkpoint) / "s_net.pt"
+    if not s_path.exists():
+        raise FileNotFoundError(f"Replay S network not found: {s_path}")
+    s_state = torch.load(s_path, map_location="cpu")
+    s_net.load_state_dict(s_state)
+    s_net.eval()
+    with torch.no_grad():
+        gates = s_net(source_embedding)
+
+    final_sd = OrderedDict()
+    for key in set(base_sd.keys()) | set(delta_sd.keys()):
+        if key == "action_queries.weight" and key in delta_sd:
+            final_sd[key] = base_sd[key] + delta_sd[key] if key in base_sd else delta_sd[key]
+            continue
+
+        if key in delta_sd and key in key2idx and torch.is_floating_point(delta_sd[key]):
+            gate = gates[key2idx[key]].to(delta_sd[key].dtype)
+            final_sd[key] = base_sd[key] + gate * delta_sd[key] if key in base_sd else gate * delta_sd[key]
+            continue
+
+        if key in base_sd and key in delta_sd:
+            final_sd[key] = (
+                base_sd[key] + delta_sd[key]
+                if torch.is_floating_point(delta_sd[key])
+                else delta_sd[key]
+            )
+        elif key in base_sd:
+            final_sd[key] = base_sd[key]
+        else:
+            final_sd[key] = delta_sd[key]
+
+    missing, unexpected = base_vla.load_state_dict(final_sd, strict=False)
+    if missing or unexpected:
+        print(f"[Replay Resume] VLM missing keys: {missing}")
+        print(f"[Replay Resume] VLM unexpected keys: {unexpected}")
+    del delta_vla, delta_sd, final_sd
+    return base_vla.to(device), selected_expert_idx
+
+
+def collapse_replay_moe_action_head(cfg: FinetuneConfig, llm_dim: int):
+    """Convert shared MoE blocks plus the text-selected expert into a regular Action Head."""
+    _, selected_expert_idx, task2idx = load_replay_embedding_bank(cfg)
+    moe_head = L1RegressionMoEActionHead(
+        input_dim=llm_dim,
+        hidden_dim=llm_dim,
+        action_dim=ACTION_DIM,
+        num_experts=len(task2idx),
+        k_gate=cfg.k_gate,
+        action_head_layer_num=cfg.action_head_layer_num,
+    ).to("cpu", dtype=torch.bfloat16)
+    moe_path = Path(cfg.replay_merged_checkpoint) / "action_head--checkpoint.pt"
+    if not moe_path.exists():
+        raise FileNotFoundError(f"Replay MoE Action Head not found: {moe_path}")
+    moe_sd = remove_ddp_in_checkpoint(torch.load(moe_path, map_location="cpu"))
+    moe_head.load_state_dict(moe_sd)
+
+    single_head = L1RegressionActionHead(
+        input_dim=llm_dim,
+        hidden_dim=llm_dim,
+        action_dim=ACTION_DIM,
+    ).to("cpu", dtype=torch.bfloat16)
+    single_sd = single_head.state_dict()
+    share_layer_num = 24 - cfg.action_head_layer_num
+
+    for key in list(single_sd.keys()):
+        source_key = None
+        source_value = None
+
+        prefix = "model.mlp_resnet_blocks."
+        if key.startswith(prefix):
+            parts = key.split(".")
+            block_idx = int(parts[2])
+            if block_idx < share_layer_num:
+                source_key = key
+            else:
+                local_idx = block_idx - share_layer_num
+                suffix_parts = parts[3:]
+                moe_prefix = f"model.mlp_resnet_moe_blocks.{local_idx}"
+                if suffix_parts == ["gating_factor"]:
+                    gate_key = f"{moe_prefix}.gating_factor"
+                    if gate_key in moe_sd:
+                        source_value = moe_sd[gate_key][selected_expert_idx].reshape(single_sd[key].shape)
+                elif suffix_parts[0] == "ffn":
+                    source_key = ".".join(
+                        [moe_prefix, "ffn", suffix_parts[1], "experts", str(selected_expert_idx)]
+                        + suffix_parts[2:]
+                    )
+                else:
+                    source_key = ".".join(
+                        [moe_prefix, suffix_parts[0], "experts", str(selected_expert_idx)]
+                        + suffix_parts[1:]
+                    )
+        elif key.startswith("model.layer_norm2."):
+            suffix = key[len("model.layer_norm2."):]
+            source_key = f"model.layer_norm2.experts.{selected_expert_idx}.{suffix}"
+        elif key.startswith("model.fc2."):
+            suffix = key[len("model.fc2."):]
+            source_key = f"model.fc2.experts.{selected_expert_idx}.{suffix}"
+        elif key in moe_sd:
+            source_key = key
+
+        if source_value is None and source_key is not None and source_key in moe_sd:
+            source_value = moe_sd[source_key]
+        if source_value is None:
+            raise KeyError(f"Could not map regular Action Head key {key!r} into replay MoE checkpoint")
+        if source_value.shape != single_sd[key].shape:
+            raise ValueError(
+                f"Shape mismatch for {key}: source={tuple(source_value.shape)}, "
+                f"target={tuple(single_sd[key].shape)}"
+            )
+        single_sd[key] = source_value.clone().to(single_sd[key].dtype)
+
+    single_head.load_state_dict(single_sd)
+    print(f"[Replay Resume] collapsed MoE Action Head using expert {selected_expert_idx}")
+    return single_head.state_dict()
 
 
 
@@ -272,7 +528,19 @@ def init_module(
     module = module_class(**module_args)
     count_parameters(module, module_name)
 
-    if cfg.resume:
+    if cfg.resume_from_replay:
+        if module_name == "action_head":
+            state_dict = collapse_replay_moe_action_head(cfg, module_args["llm_dim"])
+        elif module_name == "proprio_projector":
+            checkpoint_path = Path(cfg.replay_merged_checkpoint) / "proprio_projector--checkpoint.pt"
+            if not checkpoint_path.exists():
+                raise FileNotFoundError(f"Replay proprio projector not found: {checkpoint_path}")
+            state_dict = remove_ddp_in_checkpoint(torch.load(checkpoint_path, map_location="cpu"))
+        else:
+            raise ValueError(f"Unsupported replay-resume module: {module_name}")
+        module.load_state_dict(state_dict)
+        print(f"[Replay Resume] loaded {module_name}")
+    elif cfg.resume:
         state_dict = load_checkpoint(module_name, cfg.resum_vla_path, cfg.resume_step)
         module.load_state_dict(state_dict)
         print('loaded!!!!!!!!!')
@@ -594,7 +862,11 @@ def save_training_checkpoint(
 
     # Save merged model.safetensors for next-task resume
     if cfg.use_lora and cfg.merge_lora_during_training:
-        if cfg.resume:
+        if cfg.resume_from_replay:
+            # Rebuild the same evaluation-style initialization, then merge the
+            # current task LoRA into it for the next task's checkpoint.
+            base_vla, _ = load_vla_backbone_from_replay(cfg, "cpu")
+        elif cfg.resume:
             # Resume case: current backbone already comes from previous task checkpoint
             base_vla = AutoModelForVision2Seq.from_pretrained(
                 cfg.resum_vla_path,
@@ -806,7 +1078,10 @@ def finetune(cfg: FinetuneConfig) -> None:
 
     # Load processor and VLA
     AutoProcessor.register(OpenVLAConfig, PrismaticProcessor)
-    processor_source = cfg.resum_vla_path if cfg.resume else cfg.config_file_path
+    if cfg.resume_from_replay:
+        processor_source = cfg.replay_merged_checkpoint
+    else:
+        processor_source = cfg.resum_vla_path if cfg.resume else cfg.config_file_path
     processor = AutoProcessor.from_pretrained(processor_source, trust_remote_code=True)
 
     # ---------------------------------------------------------
@@ -814,7 +1089,11 @@ def finetune(cfg: FinetuneConfig) -> None:
     # Fresh task: initialize from pretrained source
     # Resume task: load merged model.safetensors from previous task
     # ---------------------------------------------------------
-    if cfg.resume:
+    if cfg.resume_from_replay:
+        vla, selected_replay_expert_idx = load_vla_backbone_from_replay(cfg, device_id)
+        print(f"[Replay Resume] VLA initialized with expert index {selected_replay_expert_idx}")
+        RAW_STATE_DICT = {}
+    elif cfg.resume:
         vla = load_vla_backbone_for_resume(cfg, device_id)
         RAW_STATE_DICT = {}
     else:
