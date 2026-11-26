@@ -1,5 +1,4 @@
 import os
-import os
 import subprocess
 from pathlib import Path
 
@@ -210,9 +209,28 @@ def continual_finetune(task_id, dataset_cfg):
 
         prev_task_id = task_id - 1
 
-        prev_ckpt_dir = (
-            f"{RUN_ROOT_DIR}/task{prev_task_id}--{RESUME_STEP}_chkpt"
-        )
+        if task_id == 1:
+            # No merged+Replay checkpoint exists before task1.
+            prev_ckpt_dir = (
+                f"{RUN_ROOT_DIR}/task{prev_task_id}--{RESUME_STEP}_chkpt"
+            )
+            replay_resume_args = []
+        else:
+            # From task2 onward, initialize exactly like replay evaluation:
+            # base + S(previous-task text) * merged delta, plus the
+            # text-selected Action Head expert from the previous merge.
+            prev_ckpt_dir = merged_dir(task_id)
+            replay_resume_args = [
+                "--resume_from_replay", "True",
+                "--replay_merged_checkpoint", prev_ckpt_dir,
+                "--replay_source_task", task_name(prev_task_id),
+                "--pretrained_vlm_checkpoint", PRETRAINED_VLM_CHECKPOINT,
+                "--nonzero_layer_keys_path", dataset_cfg["nonzero_layer_keys_path"],
+                "--action_head_layer_num", str(ACTION_HEAD_LAYER_NUM),
+                "--k_gate", "8",
+                "--gate_hidden_dim", str(GATE_HIDDEN_DIM),
+                "--gate_clip_value", str(GATE_CLIP_VALUE),
+            ]
 
         if not Path(prev_ckpt_dir).exists():
             raise FileNotFoundError(
@@ -231,6 +249,7 @@ def continual_finetune(task_id, dataset_cfg):
             "--resume", "True",
             "--resume_step", str(RESUME_STEP),
             "--resum_vla_path", prev_ckpt_dir,
+            *replay_resume_args,
         ]
 
     run_cmd(
