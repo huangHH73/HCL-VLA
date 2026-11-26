@@ -55,6 +55,8 @@ from experiments.robot.robot_utils import (
 )
 from prismatic.vla.constants import NUM_ACTIONS_CHUNK
 
+EXPERT_TEXT_EMBEDDINGS_NAME = "expert_text_embeddings.pt"
+
 def get_current_time():
     return time.strftime("%Y_%m_%d-%H_%M_%S")
 
@@ -141,15 +143,24 @@ class GenerateConfig:
 
     prototype_dim: int = 896
     prototype_path: Optional[str] = None
-    use_task_prototype: bool = True
+    use_task_prototype: bool = False
 
 class SGatingNet(torch.nn.Module):
     """
     Input an aggregated feature, output a gate per parameter tensor (per-tensor scalar gate)
     """
-    def __init__(self, input_dim: int, num_gates: int, hidden_dim: int = 512, clip_value: float = 1.0):
+    def __init__(
+            self,
+            input_dim: int,
+            num_gates: int,
+            hidden_dim: int = 512,
+            clip_value: float = 1.0,
+            input_mode_id: int = 1,
+    ):
         super().__init__()
         self.clip_value = clip_value
+        # Persist the S-input modality in the checkpoint. 0 = prototype, 1 = text.
+        self.register_buffer("_input_mode_id", torch.tensor(input_mode_id, dtype=torch.long))
         self.net = torch.nn.Sequential(
             torch.nn.Linear(input_dim, hidden_dim),
             torch.nn.ReLU(),
@@ -265,6 +276,135 @@ def get_task_prototype(
     return prototype_dict[task_name].to(device)
 
 
+def extract_instruction_embedding(
+        base_model: torch.nn.Module,
+        processor,
+        task_description: str,
+        device: torch.device,
+) -> torch.Tensor:
+    """Return the mean token embedding of one LIBERO task instruction."""
+    if not isinstance(task_description, str) or not task_description.strip():
+        raise ValueError("task_description must be a non-empty string.")
+
+    core = get_model_core(base_model)
+    normalized_instruction = task_description.strip().lower()
+    encoded = processor.tokenizer(
+        normalized_instruction,
+        add_special_tokens=False,
+        return_tensors="pt",
+    )
+    input_ids = encoded["input_ids"].to(device)
+    attention_mask = encoded.get("attention_mask")
+
+    if input_ids.numel() == 0:
+        raise ValueError(f"Tokenizer produced no tokens for task description: {task_description!r}")
+
+    with torch.no_grad():
+        token_embeddings = core.get_input_embeddings()(input_ids)  # [1, T, D]
+
+    if attention_mask is None:
+        feat = token_embeddings.mean(dim=1).squeeze(0)
+    else:
+        mask = attention_mask.to(device=device, dtype=token_embeddings.dtype).unsqueeze(-1)
+        denom = mask.sum(dim=1).clamp_min(1.0)
+        feat = ((token_embeddings * mask).sum(dim=1) / denom).squeeze(0)
+
+    if feat.numel() != 896:
+        raise ValueError(
+            f"Expected a 896-dimensional MiniVLM text embedding, got {feat.numel()}."
+        )
+
+    return feat
+
+
+def load_expert_text_embedding_bank(
+        checkpoint_dir: Union[str, Path],
+        task2idx: Dict[str, int],
+):
+    """Load and validate the text embedding associated with every Action Head expert."""
+    bank_path = os.path.join(str(checkpoint_dir), EXPERT_TEXT_EMBEDDINGS_NAME)
+    if not os.path.exists(bank_path):
+        raise FileNotFoundError(
+            f"Expert text embedding bank not found: {bank_path}. "
+            "Run train_replay.py first to create it."
+        )
+
+    payload = torch.load(bank_path, map_location="cpu")
+    if not isinstance(payload, dict):
+        raise TypeError(f"Invalid expert text embedding bank type: {type(payload)}")
+
+    embedding_dim = int(payload.get("embedding_dim", -1))
+    tasks_by_index = payload.get("tasks_by_index")
+    embeddings = payload.get("embeddings")
+    saved_task2idx = payload.get("task2idx")
+
+    if embedding_dim != 896:
+        raise ValueError(f"Expected embedding_dim=896 in {bank_path}, got {embedding_dim}")
+    if not isinstance(tasks_by_index, list):
+        raise TypeError(f"tasks_by_index must be a list in {bank_path}")
+    if not torch.is_tensor(embeddings) or embeddings.ndim != 2:
+        raise TypeError(f"embeddings must be a rank-2 tensor in {bank_path}")
+    if tuple(embeddings.shape) != (len(task2idx), 896):
+        raise ValueError(
+            f"Expected expert embedding shape {(len(task2idx), 896)}, "
+            f"got {tuple(embeddings.shape)}"
+        )
+    if len(tasks_by_index) != len(task2idx):
+        raise ValueError("tasks_by_index and task2idx contain different numbers of experts")
+
+    expected_task2idx = {task_name: int(expert_idx) for task_name, expert_idx in task2idx.items()}
+    if saved_task2idx != expected_task2idx:
+        raise ValueError(
+            f"Expert text embedding mapping does not match task2idx.pt: "
+            f"saved={saved_task2idx}, current={expected_task2idx}"
+        )
+
+    for expert_idx, task_name in enumerate(tasks_by_index):
+        if task_name not in expected_task2idx or expected_task2idx[task_name] != expert_idx:
+            raise ValueError(
+                f"Invalid task/expert ordering at index {expert_idx}: {task_name}"
+            )
+
+    logger.info(f"Loaded expert text embedding bank from: {bank_path}")
+    return embeddings.float(), tasks_by_index
+
+
+def select_expert_by_text_similarity(
+        query_embedding: torch.Tensor,
+        expert_embeddings: torch.Tensor,
+        tasks_by_index,
+):
+    """Select the expert whose saved instruction embedding has maximum cosine similarity."""
+    query_embedding = query_embedding.detach().float().cpu().view(1, -1)
+    expert_embeddings = expert_embeddings.detach().float().cpu()
+
+    if query_embedding.shape[1] != expert_embeddings.shape[1]:
+        raise ValueError(
+            f"Query/expert embedding dimension mismatch: "
+            f"query={query_embedding.shape[1]}, experts={expert_embeddings.shape[1]}"
+        )
+
+    similarities = F.cosine_similarity(
+        expert_embeddings,
+        query_embedding.expand_as(expert_embeddings),
+        dim=1,
+        eps=1e-8,
+    )
+    selected_expert_idx = int(similarities.argmax().item())
+    selected_task_name = tasks_by_index[selected_expert_idx]
+
+    similarity_by_task = {
+        task_name: float(similarities[expert_idx].item())
+        for expert_idx, task_name in enumerate(tasks_by_index)
+    }
+    sorted_scores = sorted(similarity_by_task.items(), key=lambda item: item[1], reverse=True)
+    top1_score = sorted_scores[0][1]
+    top2_score = sorted_scores[1][1] if len(sorted_scores) > 1 else None
+    margin = top1_score - top2_score if top2_score is not None else None
+
+    return selected_expert_idx, selected_task_name, similarity_by_task, margin
+
+
 def load_base_and_delta_models(cfg):
     from experiments.robot.robot_utils import get_model
     from copy import deepcopy
@@ -355,6 +495,7 @@ def initialize_moe_model_with_s(
         delta_model,
         key2idx,
         task_name: str,
+        task_description: str,
         prototype_dict: Optional[Dict[str, torch.Tensor]] = None,
 ):
     from experiments.robot.robot_utils import get_model
@@ -368,7 +509,10 @@ def initialize_moe_model_with_s(
     base_model = base_model.to(device)
     delta_model = delta_model.to(device)
 
-    # 2. Construct S input from task prototype
+    # The tokenizer must match the model prompt/token vocabulary used in training.
+    processor = get_processor(cfg)
+
+    # 2. Construct S input from either the legacy prototype or the instruction text.
     if cfg.use_task_prototype:
         assert prototype_dict is not None, "prototype_dict must not be None when use_task_prototype=True"
         feat = get_task_prototype(
@@ -377,7 +521,12 @@ def initialize_moe_model_with_s(
             device=device,
         )  # [prototype_dim]
     else:
-        raise NotImplementedError("Text-based S input is disabled in this prototype-based evaluation.")
+        feat = extract_instruction_embedding(
+            base_model=base_model,
+            processor=processor,
+            task_description=task_description,
+            device=device,
+        )  # [896]
 
     gates = s_net(feat.float())  # [num_gates]
 
@@ -395,7 +544,6 @@ def initialize_moe_model_with_s(
     proprio_projector = get_proprio_projector(cfg, model.llm_dim, proprio_dim=8).to(device)
     action_head = get_moe_action_head(cfg, model.llm_dim).to(device)
 
-    processor = get_processor(cfg)
     check_unnorm_key(cfg, model)
 
     return model, action_head, proprio_projector, processor
@@ -739,6 +887,10 @@ def eval_libero(cfg: GenerateConfig) -> float:
     else:
         llm_dim = get_model_core(base_model).llm_dim
         s_input_dim = llm_dim
+        if s_input_dim != 896:
+            raise ValueError(
+                f"Expected a 896-dimensional MiniVLM text embedding, got llm_dim={s_input_dim}."
+            )
 
     selected_gate_keys = None
     if cfg.nonzero_layer_keys_path:
@@ -755,9 +907,19 @@ def eval_libero(cfg: GenerateConfig) -> float:
         num_gates=len(gate_keys),
         hidden_dim=cfg.gate_hidden_dim,
         clip_value=cfg.gate_clip_value,
+        input_mode_id=0 if cfg.use_task_prototype else 1,
     ).cuda()
 
-    s_net.load_state_dict(torch.load(s_path, map_location="cpu"))
+    s_state = torch.load(s_path, map_location="cpu")
+    expected_mode_id = 0 if cfg.use_task_prototype else 1
+    saved_mode = s_state.get("_input_mode_id")
+    saved_mode_id = int(saved_mode.item()) if torch.is_tensor(saved_mode) else None
+    if saved_mode_id != expected_mode_id:
+        raise ValueError(
+            f"Incompatible S checkpoint at {s_path}: saved input_mode_id={saved_mode_id}, "
+            f"expected={expected_mode_id}. Retrain train_replay.py with text-embedding input first."
+        )
+    s_net.load_state_dict(s_state)
     s_net.eval()
 
     if cfg.eval_tasks is not None and isinstance(cfg.eval_tasks, str):
@@ -807,6 +969,13 @@ def eval_libero(cfg: GenerateConfig) -> float:
     task2idx_path = os.path.join(cfg.pretrained_checkpoint, 'task2idx.pt')
     task2idx = torch.load(task2idx_path)
 
+    expert_embeddings, expert_tasks_by_index = load_expert_text_embedding_bank(
+        checkpoint_dir=cfg.pretrained_checkpoint,
+        task2idx=task2idx,
+    )
+    expert_routing_processor = get_processor(cfg)
+    expert_routing_device = next(get_model_core(base_model).parameters()).device
+
     # If no eval_tasks specified, evaluate all tasks by default
     if cfg.eval_tasks is None:
         cfg.eval_tasks = list(task2idx.keys())  # e.g. ["task1", "task2", ...]
@@ -819,7 +988,6 @@ def eval_libero(cfg: GenerateConfig) -> float:
         assert task_name in task2idx, f"{task_name} not found in task2idx, available keys: {list(task2idx.keys())}"
 
         cfg.mask_key = task_name
-        cfg.expert_idx = task2idx[task_name]
         cfg.expert_name = f"{cfg.task_suite_name}_no_noops_{task_name}"
 
         task_id = int(task_name.replace("task", ""))
@@ -834,6 +1002,27 @@ def eval_libero(cfg: GenerateConfig) -> float:
         tmp_env.close()
         del tmp_env
 
+        query_embedding = extract_instruction_embedding(
+            base_model=base_model,
+            processor=expert_routing_processor,
+            task_description=task_description,
+            device=expert_routing_device,
+        )
+        selected_expert_idx, selected_expert_task, similarity_by_task, similarity_margin = (
+            select_expert_by_text_similarity(
+                query_embedding=query_embedding,
+                expert_embeddings=expert_embeddings,
+                tasks_by_index=expert_tasks_by_index,
+            )
+        )
+        cfg.expert_idx = selected_expert_idx
+
+        logger.info(f"Expert text similarities: {similarity_by_task}")
+        logger.info(
+            f"Selected expert by text: expert_idx={selected_expert_idx}, "
+            f"expert_task={selected_expert_task}, margin={similarity_margin}"
+        )
+
         logger.info(
             f"Evaluating task: {task_name}, expert_idx={cfg.expert_idx}, "
             f"expert_name={cfg.expert_name}, description={task_description}"
@@ -847,6 +1036,7 @@ def eval_libero(cfg: GenerateConfig) -> float:
                 delta_model,
                 key2idx,
                 task_name=task_name,
+                task_description=task_description,
                 prototype_dict=prototype_dict,
             )
 
